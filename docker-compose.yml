@@ -1,0 +1,160 @@
+# Core stack:      docker compose up --build -d
+# Demo data:       docker compose --profile demo run --rm demo
+# Kafka ingestion: docker compose --profile streaming up -d
+# Scheduling:      docker compose --profile airflow up -d
+name: modelpulse
+
+x-backend: &backend
+  build: ./backend
+  image: modelpulse-backend
+  restart: unless-stopped
+  environment: &backend-env
+    MODELPULSE_SECRET_KEY: ${MODELPULSE_SECRET_KEY:?Copy .env.example to .env and set it}
+    MODELPULSE_DATABASE_URL: postgresql+psycopg://modelpulse:${POSTGRES_PASSWORD:?Set it in .env}@postgres:5432/modelpulse
+    MODELPULSE_REDIS_URL: redis://redis:6379/0
+    MODELPULSE_KAFKA_BOOTSTRAP_SERVERS: ${MODELPULSE_KAFKA_BOOTSTRAP_SERVERS:-}
+    MODELPULSE_CORS_ORIGINS: ${MODELPULSE_CORS_ORIGINS:-http://localhost:8080}
+    MODELPULSE_LOG_LEVEL: ${MODELPULSE_LOG_LEVEL:-INFO}
+    MODELPULSE_BOOTSTRAP_ADMIN_EMAIL: ${MODELPULSE_BOOTSTRAP_ADMIN_EMAIL:?Set it in .env}
+    MODELPULSE_BOOTSTRAP_ADMIN_PASSWORD: ${MODELPULSE_BOOTSTRAP_ADMIN_PASSWORD:?Set it in .env}
+  volumes:
+    - storage:/data/storage
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: modelpulse
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set it in .env}
+      POSTGRES_DB: modelpulse
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U modelpulse -d modelpulse"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--maxmemory", "64mb", "--maxmemory-policy", "volatile-ttl"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    <<: *backend
+    restart: "no"
+    command: ["sh", "-c", "alembic upgrade head && modelpulse bootstrap"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *backend
+    # Published on localhost only, for the API docs. Browsers go through `web`.
+    ports: ["127.0.0.1:8000:8000"]
+    command: ["uvicorn", "modelpulse.asgi:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/health/ready', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  worker:
+    <<: *backend
+    command: ["modelpulse", "worker"]
+
+  web:
+    build: ./frontend
+    image: modelpulse-web
+    restart: unless-stopped
+    ports: ["${WEB_PORT:-8080}:8080"]
+    depends_on:
+      api:
+        condition: service_healthy
+
+  demo:
+    <<: *backend
+    profiles: ["demo"]
+    restart: "no"
+    command: ["modelpulse", "demo", "--api", "http://api:8000", "--cache-dir", "/data/demo"]
+    depends_on:
+      api:
+        condition: service_healthy
+      worker:
+        condition: service_started
+
+  kafka:
+    image: apache/kafka:3.9.1
+    profiles: ["streaming"]
+    restart: unless-stopped
+    ports: ["127.0.0.1:9094:9094"]
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,HOST://:9094
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,HOST://localhost:9094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_NUM_PARTITIONS: 3
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+
+  consumer:
+    <<: *backend
+    profiles: ["streaming"]
+    command: ["modelpulse", "consumer"]
+    environment:
+      <<: *backend-env
+      MODELPULSE_KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    depends_on:
+      kafka:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  airflow:
+    image: apache/airflow:3.4.1-python3.12
+    profiles: ["airflow"]
+    restart: unless-stopped
+    command: ["standalone"]
+    ports: ["127.0.0.1:8081:8080"]
+    environment:
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "False"
+      MODELPULSE_API_URL: http://api:8000
+      # An engineer key from Settings > API keys.
+      MODELPULSE_API_KEY: ${MODELPULSE_API_KEY:-}
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags:ro
+      - airflow:/opt/airflow
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  postgres:
+  storage:
+  airflow:
